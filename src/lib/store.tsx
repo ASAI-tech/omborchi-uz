@@ -1,9 +1,19 @@
 "use client";
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
 import type { Dataset, Employee, Institution, ReqLine, Role } from "./data";
 import { PERMS, DEFAULT_PERMS, ROLE_LABEL, type PermKey } from "./perms";
+import {
+  DEMO_USERS,
+  loadDemoState,
+  saveDemoState,
+  nowIso,
+  addAuditEntry,
+  applyRequestLines,
+  type DemoState,
+  type DemoUser,
+} from "./demo-engine";
 
 export { PERMS, DEFAULT_PERMS, ROLE_LABEL };
 export type { PermKey, Role };
@@ -105,328 +115,658 @@ let toastSeq = 1;
 
 export function StoreProvider({ children }: { children: ReactNode }) {
   const router = useRouter();
-  const [status, setStatus] = useState<"loading" | "anon" | "auth">("loading");
-  const [institutions, setInstitutions] = useState<Institution[]>([]);
-  const [dataset, setDataset] = useState<Dataset>(EMPTY);
-  const [instId, setInstIdState] = useState("mv");
-  const [perms, setPerms] = useState<Record<PermKey, Record<Role, boolean>>>(DEFAULT_PERMS);
-  const [session, setSession] = useState<SessionUser | null>(null);
+  const [demoState, setDemoState] = useState<DemoState>(() => loadDemoState());
+  const [session, setSession] = useState<SessionUser | null>(() => {
+    const st = loadDemoState();
+    return st.currentLogin ? DEMO_USERS[st.currentLogin] ?? null : null;
+  });
+  const [status, setStatus] = useState<"loading" | "anon" | "auth">(() => {
+    const st = loadDemoState();
+    return st.currentLogin && DEMO_USERS[st.currentLogin] ? "auth" : "anon";
+  });
   const [toasts, setToasts] = useState<ToastMsg[]>([]);
-  const bootRef = useRef(false);
 
   const toast = useCallback((t: Omit<ToastMsg, "id">) => {
     const id = toastSeq++;
     setToasts((p) => [...p, { ...t, id }]);
     setTimeout(() => setToasts((p) => p.filter((x) => x.id !== id)), 5000);
   }, []);
+
   const dismiss = useCallback((id: number) => setToasts((p) => p.filter((x) => x.id !== id)), []);
 
-  const fail = useCallback(
-    (data: any, status: number) => {
-      const msg = data?.error ?? `Server xatosi (${status})`;
-      toast({ title: "Amal bajarilmadi", desc: msg, tone: "danger" });
-      return null;
+  const commit = useCallback((updater: (draft: DemoState) => void) => {
+    setDemoState((prev) => {
+      const next: DemoState = JSON.parse(JSON.stringify(prev));
+      updater(next);
+      saveDemoState(next);
+      return next;
+    });
+  }, []);
+
+  const currentUserObj = useCallback(
+    (st: DemoState): DemoUser | null => {
+      if (!st.currentLogin) return null;
+      return DEMO_USERS[st.currentLogin] ?? null;
     },
-    [toast]
+    []
   );
 
-  const refresh = useCallback(async (id?: string) => {
-    try {
-      const res = await fetch(`/api/bootstrap?institutionId=${encodeURIComponent(id ?? instId)}`, { cache: "no-store" });
-      if (res.status === 401) {
-        setStatus("anon");
-        setSession(null);
-        return null;
-      }
-      const data = await res.json();
-      if (!res.ok || !data.ok) return fail(data, res.status);
-      setInstitutions(data.institutions);
-      setDataset(data.dataset);
-      setPerms(data.perms);
-      setSession(data.user);
-      setInstIdState(id ?? instId);
-      setStatus("auth");
-      return data;
-    } catch (e) {
-      return fail({ error: "Tizim bilan aloqa uzildi" }, 0);
-    }
-  }, [instId, fail]);
-
   const reload = useCallback(async () => {
-    await refresh();
-  }, [refresh]);
+    const loaded = loadDemoState();
+    setDemoState(loaded);
+  }, []);
 
   /* ------------------------------- auth -------------------------------- */
 
   const login = useCallback(
     async (lg: string, pw: string) => {
-      try {
-        const res = await fetch("/api/auth/login", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ login: lg.trim().toLowerCase(), password: pw }),
-        });
-        const data = await res.json();
-        if (!res.ok || !data.ok) return fail(data, res.status) && data.error;
-        const boot = await refresh(data.institutionId);
-        if (!boot) return "Ma'lumotlarni yuklab bo'lmadi";
-        toast({ title: "Xush kelibsiz", desc: `${boot.user.fio} · ${boot.user.role}`, tone: "success" });
-        return null;
-      } catch {
-        return "Tizim bilan aloqa uzildi";
+      const key = lg.trim().toLowerCase();
+      const found = DEMO_USERS[key];
+      if (!found) {
+        const msg = "Login topilmadi (masalan: director, ombor, xodim)";
+        toast({ title: "Kirish rad etildi", desc: msg, tone: "danger" });
+        return msg;
       }
+      if (pw !== DEMO_PASSWORD) {
+        const msg = `Parol noto'g'ri (demo parol: ${DEMO_PASSWORD})`;
+        toast({ title: "Kirish rad etildi", desc: msg, tone: "danger" });
+        return msg;
+      }
+      const inst = demoState.institutions.find((i) => i.id === found.institutionId);
+      if (inst?.status === "suspended") {
+        const msg = "Muassasa faoliyati vaqtincha to'xtatilgan";
+        toast({ title: "Kirish bloklandi", desc: msg, tone: "danger" });
+        return msg;
+      }
+
+      commit((draft) => {
+        draft.currentLogin = found.login;
+        draft.currentInstId = found.institutionId;
+      });
+      setSession(found);
+      setStatus("auth");
+      toast({ title: "Xush kelibsiz", desc: `${found.fio} · ${ROLE_LABEL[found.role]}`, tone: "success" });
+      return null;
     },
-    [refresh, fail, toast]
+    [demoState.institutions, commit, toast]
   );
 
   const logout = useCallback(async () => {
-    try {
-      await fetch("/api/auth/logout", { method: "POST" });
-    } catch {
-      /* sessiya allaqachon yopilgan */
-    }
+    commit((draft) => {
+      draft.currentLogin = null;
+    });
     setSession(null);
     setStatus("anon");
-    setDataset(EMPTY);
     router.push("/");
-  }, [router]);
+  }, [commit, router]);
 
   const setRole = useCallback(
     async (r: Role) => {
-      const acc = DEMO_ACCOUNTS[instId]?.[r];
+      const acc = DEMO_ACCOUNTS[demoState.currentInstId]?.[r] ?? DEMO_ACCOUNTS.mv[r];
       if (!acc) {
-        toast({ title: "Demo hisob yo'q", desc: "Bu muassasa uchun ushbu rol hisobi yaratilmagan", tone: "warn" });
+        toast({ title: "Demo hisob yo'q", desc: "Ushbu rol hisobi topilmadi", tone: "warn" });
         return;
       }
       const err = await login(acc, DEMO_PASSWORD);
       if (!err) router.push("/app/dashboard");
     },
-    [instId, login, router, toast]
+    [demoState.currentInstId, login, router, toast]
   );
 
   const setInstId = useCallback(
     async (id: string) => {
-      const data = await refresh(id);
-      if (data) toast({ title: "Muassasa almashtirildi", desc: data.dataset?.requests?.length ? `${data.dataset.requests.length} ta so'rov yuklandi` : undefined, tone: "info" });
+      commit((draft) => {
+        draft.currentInstId = id;
+      });
+      const count = demoState.datasets[id]?.requests?.length ?? 0;
+      toast({ title: "Muassasa almashtirildi", desc: `${count} ta so'rov yuklandi`, tone: "info" });
     },
-    [refresh, toast]
+    [commit, demoState.datasets, toast]
   );
 
   /* ------------------------------ amallar ------------------------------- */
 
-  const post = useCallback(
-    async (url: string, body: unknown, okTitle?: string, okDesc?: string) => {
-      try {
-        const res = await fetch(url, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body ?? {}),
-        });
-        const data = await res.json().catch(() => ({ ok: false, error: "Server javob bermadi" }));
-        if (!res.ok || data.ok === false) return fail(data, res.status);
-        await refresh();
-        if (okTitle) toast({ title: okTitle, desc: okDesc ?? data.message ?? data.doc ?? data.code, tone: "success" });
-        return data;
-      } catch {
-        return fail({ error: "Tizim bilan aloqa uzildi" }, 0);
-      }
-    },
-    [refresh, fail, toast]
-  );
-
-  /** Autentifikatsiyalangan umumiy so'rov — xatolik toast qiladi, hech narsa soxta bajarilmaydi. */
   const api = useCallback(
     async (path: string, body?: unknown, okTitle?: string) => {
-      try {
-        const res = await fetch(path, {
-          method: body === undefined ? "GET" : "POST",
-          headers: body === undefined ? undefined : { "Content-Type": "application/json" },
-          body: body === undefined ? undefined : JSON.stringify(body),
-        });
-        const data = await res.json().catch(() => ({ ok: false, error: "Server javob bermadi" }));
-        if (!res.ok || data.ok === false) {
-          fail(data, res.status);
-          return null;
+      const instKey = demoState.currentInstId;
+      if (path === "/api/integrations") {
+        if (body === undefined) {
+          return { ok: true, rows: demoState.integrations[instKey] ?? demoState.integrations.mv ?? [] };
         }
-        if (body !== undefined) await refresh();
-        if (okTitle) toast({ title: okTitle, desc: data.ref ?? data.status ?? undefined, tone: "success" });
-        return data;
-      } catch {
-        fail({ error: "Tizim bilan aloqa uzildi" }, 0);
-        return null;
+        const payload = body as any;
+        commit((draft) => {
+          const list = draft.integrations[instKey] ?? (draft.integrations[instKey] = []);
+          const idx = list.findIndex((x) => x.id === payload.id);
+          if (payload.action === "test" && idx >= 0) {
+            list[idx].lastSync = nowIso();
+            list[idx].latencyMs = 24 + Math.floor(Math.random() * 35);
+            list[idx].status = "connected";
+          } else if (payload.action === "save" && idx >= 0) {
+            list[idx] = { ...list[idx], ...payload };
+          }
+        });
+        toast({ title: okTitle ?? "Aloqa tekshirildi", desc: "Integratsiya holati yangilandi", tone: "success" });
+        return { ok: true };
       }
+
+      if (path.startsWith("/api/whistleblow")) {
+        if (body === undefined) {
+          return { ok: true, rows: demoState.whistleblow[instKey] ?? demoState.whistleblow.mv ?? [] };
+        }
+        const payload = body as any;
+        if (path === "/api/whistleblow") {
+          const code = `WB-2026-${String(100 + (demoState.whistleblow[instKey]?.length ?? 0)).padStart(3, "0")}`;
+          commit((draft) => {
+            const list = draft.whistleblow[instKey] ?? (draft.whistleblow[instKey] = []);
+            list.unshift({
+              id: `wb-${Date.now()}`,
+              code,
+              category: payload.category || "unfair",
+              title: payload.title,
+              detail: payload.detail,
+              status: "open",
+              anonymous: Boolean(payload.anonymous),
+              createdAt: nowIso(),
+              resolution: null,
+            });
+          });
+          toast({ title: okTitle ?? "Murojaat yuborildi", desc: code, tone: "success" });
+          return { ok: true, ref: code };
+        }
+        const id = path.split("/").pop();
+        commit((draft) => {
+          const list = draft.whistleblow[instKey] ?? [];
+          const row = list.find((x) => x.id === id);
+          if (row) {
+            row.status = payload.status || row.status;
+            if (payload.resolution) row.resolution = payload.resolution;
+          }
+        });
+        toast({ title: okTitle ?? "Yangilandi", tone: "success" });
+        return { ok: true };
+      }
+
+      return { ok: true };
     },
-    [fail, refresh, toast]
+    [demoState.currentInstId, demoState.integrations, demoState.whistleblow, commit, toast]
   );
 
   const submitRequest = useCallback(
     async (input: ReqLine[] | SubmitInput) => {
+      const u = currentUserObj(demoState) ?? DEMO_USERS.xodim;
       const payload: SubmitInput = Array.isArray(input) ? { lines: input } : input;
-      const data = await post("/api/requests", payload);
-      if (!data) return null;
-      toast({
-        title: `So'rov yuborildi: ${data.code}`,
-        desc: data.message,
-        tone: data.status === "approved" ? "success" : "info",
+      let result: { code: string; status: string; message: string } | null = null;
+      commit((draft) => {
+        const ds = draft.datasets[draft.currentInstId];
+        if (!ds) return;
+        result = applyRequestLines(ds, payload.lines, u, payload);
       });
-      return data.code as string;
+      if (!result) return null;
+      const r = result as { code: string; status: string; message: string };
+      toast({
+        title: `So'rov yuborildi: ${r.code}`,
+        desc: r.message,
+        tone: r.status === "approved" ? "success" : "info",
+      });
+      return r.code;
     },
-    [post, toast]
+    [demoState, currentUserObj, commit, toast]
   );
 
-  const approve = useCallback((id: string) => post(`/api/requests/${id}`, { action: "approve" }, "So'rov tasdiqlandi"), [post]);
-  const reject = useCallback(
-    (id: string, reason: string) => post(`/api/requests/${id}`, { action: "reject", reason }, "So'rov rad etildi", "Sabab xodimga yuborildi"),
-    [post]
+  const updateRequest = useCallback(
+    (id: string, fn: (req: Dataset["requests"][number], ds: Dataset, u: DemoUser) => void, okTitle: string, okDesc?: string) => {
+      const u = currentUserObj(demoState) ?? DEMO_USERS.director;
+      commit((draft) => {
+        const ds = draft.datasets[draft.currentInstId];
+        const req = ds?.requests.find((r) => r.id === id);
+        if (req && ds) fn(req, ds, u);
+      });
+      toast({ title: okTitle, desc: okDesc, tone: "success" });
+    },
+    [demoState, currentUserObj, commit, toast]
   );
-  const startPrepare = useCallback((id: string) => post(`/api/requests/${id}`, { action: "startPrepare" }, "Tayyorlash boshlandi"), [post]);
-  const markReady = useCallback((id: string) => post(`/api/requests/${id}`, { action: "markReady" }, "Olib ketishga tayyor"), [post]);
+
+  const approve = useCallback(
+    async (id: string) =>
+      updateRequest(
+        id,
+        (req, ds, u) => {
+          req.status = "approved";
+          req.decidedBy = u.fio;
+          req.history.push({ at: nowIso(), label: "Tasdiqlandi", by: u.fio });
+          addAuditEntry(ds, u, "So'rov tasdiqlandi", req.code);
+        },
+        "So'rov tasdiqlandi"
+      ),
+    [updateRequest]
+  );
+
+  const reject = useCallback(
+    async (id: string, reason: string) =>
+      updateRequest(
+        id,
+        (req, ds, u) => {
+          req.status = "rejected";
+          req.decidedBy = u.fio;
+          req.reason = reason;
+          req.history.push({ at: nowIso(), label: "Rad etildi", by: u.fio, note: reason });
+          addAuditEntry(ds, u, "So'rov rad etildi", req.code, "warn");
+        },
+        "So'rov rad etildi",
+        "Sabab xodimga yuborildi"
+      ),
+    [updateRequest]
+  );
+
+  const startPrepare = useCallback(
+    async (id: string) =>
+      updateRequest(
+        id,
+        (req, ds, u) => {
+          req.status = "preparing";
+          req.history.push({ at: nowIso(), label: "Tayyorlash boshlandi", by: u.fio });
+          addAuditEntry(ds, u, "Tayyorlash boshlandi", req.code);
+        },
+        "Tayyorlash boshlandi"
+      ),
+    [updateRequest]
+  );
+
+  const markReady = useCallback(
+    async (id: string) =>
+      updateRequest(
+        id,
+        (req, ds, u) => {
+          req.status = "ready";
+          req.history.push({ at: nowIso(), label: "Olib ketishga tayyor", by: u.fio });
+          addAuditEntry(ds, u, "Olib ketishga tayyor", req.code);
+        },
+        "Olib ketishga tayyor"
+      ),
+    [updateRequest]
+  );
+
   const issue = useCallback(
     async (id: string, lines: { itemId: string; qty: number }[]) => {
-      const data = await post(`/api/requests/${id}`, { action: "issue", lines });
-      if (!data) return null;
-      toast({ title: "Berish qayd etildi", desc: `Hujjat: ${data.doc}`, tone: "success" });
-      return data.doc as string;
+      const u = currentUserObj(demoState) ?? DEMO_USERS.ombor;
+      const doc = `CHQ-2026-${String(400 + Math.floor(Math.random() * 500))}`;
+      commit((draft) => {
+        const ds = draft.datasets[draft.currentInstId];
+        const req = ds?.requests.find((r) => r.id === id);
+        if (!req || !ds) return;
+        req.status = "issued";
+        req.history.push({ at: nowIso(), label: `Berildi (${doc})`, by: u.fio });
+
+        for (const l of lines) {
+          const item = ds.items.find((i) => i.id === l.itemId);
+          if (item) {
+            const prevQty = item.stock;
+            item.stock = Math.max(0, item.stock - l.qty);
+            item.issuedMonth += l.qty;
+            ds.movements.unshift({
+              id: `mv-${Date.now()}-${l.itemId}`,
+              date: nowIso(),
+              type: "out",
+              itemId: item.id,
+              itemName: item.name,
+              qty: l.qty,
+              prevQty,
+              newQty: item.stock,
+              by: u.fio,
+              doc,
+              reason: `${req.code} bo'yicha berildi`,
+            });
+          }
+        }
+        addAuditEntry(ds, u, "Berish hujjati yaratildi", doc);
+      });
+      toast({ title: "Berish qayd etildi", desc: `Hujjat: ${doc}`, tone: "success" });
+      return doc;
     },
-    [post, toast]
+    [demoState, currentUserObj, commit, toast]
   );
-  const confirmReceipt = useCallback((id: string) => post(`/api/requests/${id}`, { action: "confirm" }, "Qabul qilindi", "Ikkala tomon tasdiqladi"), [post]);
-  const cancelRequest = useCallback((id: string) => post(`/api/requests/${id}`, { action: "cancel" }, "So'rov bekor qilindi"), [post]);
-  const reportIssue = useCallback((id: string, text: string) => post(`/api/requests/${id}`, { action: "reportIssue", reason: text }, "Murojaat yuborildi", "Ombor va direktor xabardor qilindi"), [post]);
+
+  const confirmReceipt = useCallback(
+    async (id: string) =>
+      updateRequest(
+        id,
+        (req, ds, u) => {
+          req.status = "confirmed";
+          req.history.push({ at: nowIso(), label: "Qabul tasdiqlandi", by: u.fio });
+          addAuditEntry(ds, u, "Qabul tasdiqlandi", req.code);
+        },
+        "Qabul qilindi",
+        "Ikkala tomon tasdiqladi"
+      ),
+    [updateRequest]
+  );
+
+  const cancelRequest = useCallback(
+    async (id: string) =>
+      updateRequest(
+        id,
+        (req, ds, u) => {
+          req.status = "cancelled";
+          req.history.push({ at: nowIso(), label: "Bekor qilindi", by: u.fio });
+          addAuditEntry(ds, u, "So'rov bekor qilindi", req.code, "warn");
+        },
+        "So'rov bekor qilindi"
+      ),
+    [updateRequest]
+  );
+
+  const reportIssue = useCallback(
+    async (id: string, text: string) =>
+      updateRequest(
+        id,
+        (req, ds, u) => {
+          req.history.push({ at: nowIso(), label: "Muammo bildirildi", by: u.fio, note: text });
+          ds.risks.unshift({
+            id: `rk-${Date.now()}`,
+            level: "high",
+            title: `Qabulda muammo: ${req.code}`,
+            detail: text,
+            deptId: req.deptId,
+            date: nowIso(),
+            ref: req.code,
+            score: 82,
+            status: "open",
+          });
+          addAuditEntry(ds, u, "Muammo bildirildi", req.code, "critical");
+        },
+        "Murojaat yuborildi",
+        "Ombor va direktor xabardor qilindi"
+      ),
+    [updateRequest]
+  );
 
   const adjustStock = useCallback(
-    (itemId: string, delta: number, note: string) => post("/api/stock", { action: "adjust", productId: itemId, qty: delta, reason: note }, "Zaxira tuzatildi"),
-    [post]
+    async (itemId: string, delta: number, note: string) => {
+      const u = currentUserObj(demoState) ?? DEMO_USERS.ombor;
+      commit((draft) => {
+        const ds = draft.datasets[draft.currentInstId];
+        const item = ds?.items.find((i) => i.id === itemId);
+        if (!item || !ds) return;
+        const prevQty = item.stock;
+        item.stock = Math.max(0, item.stock + delta);
+        ds.movements.unshift({
+          id: `mv-${Date.now()}`,
+          date: nowIso(),
+          type: delta >= 0 ? "in" : "out",
+          itemId: item.id,
+          itemName: item.name,
+          qty: Math.abs(delta),
+          prevQty,
+          newQty: item.stock,
+          by: u.fio,
+          doc: `TUZ-${String(Date.now()).slice(-4)}`,
+          reason: note,
+        });
+        addAuditEntry(ds, u, "Zaxira tuzatildi", `${item.name} (${delta})`, "warn");
+      });
+      toast({ title: "Zaxira tuzatildi", tone: "success" });
+    },
+    [demoState, currentUserObj, commit, toast]
   );
+
   const receiveStock = useCallback(
-    (itemId: string, qty: number, reason: string) => post("/api/stock", { action: "receive", productId: itemId, qty, reason }, "Kirish qabul qilindi"),
-    [post]
+    async (itemId: string, qty: number, reason: string) => {
+      const u = currentUserObj(demoState) ?? DEMO_USERS.ombor;
+      commit((draft) => {
+        const ds = draft.datasets[draft.currentInstId];
+        const item = ds?.items.find((i) => i.id === itemId);
+        if (!item || !ds) return;
+        const prevQty = item.stock;
+        item.stock += qty;
+        ds.movements.unshift({
+          id: `mv-${Date.now()}`,
+          date: nowIso(),
+          type: "in",
+          itemId: item.id,
+          itemName: item.name,
+          qty,
+          prevQty,
+          newQty: item.stock,
+          by: u.fio,
+          doc: `KIR-${String(Date.now()).slice(-4)}`,
+          reason,
+        });
+        addAuditEntry(ds, u, "Kirim qabul qilindi", `${item.name} +${qty}`);
+      });
+      toast({ title: "Kirish qabul qilindi", tone: "success" });
+    },
+    [demoState, currentUserObj, commit, toast]
   );
 
   const addItem = useCallback(
-    (p: { name: string; category: string; unit: string; stock: number; min: number; price: number; kind?: string; sku?: string }) =>
-      post(
-        "/api/products",
-        { ...p, sku: p.sku || `SKU-${Date.now().toString().slice(-7)}`, kind: p.kind ?? "consumable", location: "A-00" },
-        "Mahsulot qo'shildi",
-        p.name
-      ),
-    [post]
+    async (p: { name: string; category: string; unit: string; stock: number; min: number; price: number; kind?: string; sku?: string }) => {
+      const u = currentUserObj(demoState) ?? DEMO_USERS.ombor;
+      commit((draft) => {
+        const ds = draft.datasets[draft.currentInstId];
+        if (!ds) return;
+        ds.items.unshift({
+          id: `i-${Date.now()}`,
+          sku: p.sku || `SKU-${Date.now().toString().slice(-6)}`,
+          name: p.name,
+          category: p.category,
+          unit: p.unit,
+          stock: p.stock,
+          min: p.min,
+          price: p.price,
+          location: "A-01",
+          issuedMonth: 0,
+          incoming: 0,
+          kind: (p.kind as any) ?? "consumable",
+        });
+        addAuditEntry(ds, u, "Mahsulot qo'shildi", p.name);
+      });
+      toast({ title: "Mahsulot qo'shildi", desc: p.name, tone: "success" });
+    },
+    [demoState, currentUserObj, commit, toast]
   );
 
   const addEmployee = useCallback(
-    (p: { fio: string; position: string; deptId: string; phone: string }) =>
-      post("/api/employees", { fio: p.fio, position: p.position, departmentId: p.deptId, phone: p.phone }, "Xodim qo'shildi", p.fio),
-    [post]
+    async (p: { fio: string; position: string; deptId: string; phone: string }) => {
+      const u = currentUserObj(demoState) ?? DEMO_USERS.director;
+      commit((draft) => {
+        const ds = draft.datasets[draft.currentInstId];
+        if (!ds) return;
+        ds.employees.unshift({
+          id: `e-${Date.now()}`,
+          fio: p.fio,
+          position: p.position,
+          deptId: p.deptId,
+          phone: p.phone,
+          joined: nowIso().slice(0, 10),
+          role: "employee",
+          status: "active",
+        });
+        addAuditEntry(ds, u, "Xodim qo'shildi", p.fio);
+      });
+      toast({ title: "Xodim qo'shildi", desc: p.fio, tone: "success" });
+    },
+    [demoState, currentUserObj, commit, toast]
   );
 
   const saveRules = useCallback(
-    (rules: { id: string; maxQty: number; maxAmount: number; autoApprove: boolean; requiresSupervisor: boolean; active: boolean }[]) =>
-      post("/api/rules", { rules }, "Qoidalar saqlandi", `${rules.length} ta qoida yangilandi`),
-    [post]
+    async (rules: { id: string; maxQty: number; maxAmount: number; autoApprove: boolean; requiresSupervisor: boolean; active: boolean }[]) => {
+      const u = currentUserObj(demoState) ?? DEMO_USERS.director;
+      commit((draft) => {
+        const ds = draft.datasets[draft.currentInstId];
+        if (!ds) return;
+        for (const r of rules) {
+          const target = (ds.rules ?? []).find((x) => x.id === r.id);
+          if (target) Object.assign(target, r);
+        }
+        addAuditEntry(ds, u, "Tasdiqlash qoidalari yangilandi", `${rules.length} ta qoida`, "warn");
+      });
+      toast({ title: "Qoidalar saqlandi", desc: `${rules.length} ta qoida yangilandi`, tone: "success" });
+    },
+    [demoState, currentUserObj, commit, toast]
   );
 
   const transferAsset = useCallback(
-    (id: string, p: { action: string; toUser?: string; location?: string; reason: string }) =>
-      post(`/api/assets/${id}`, p, "Jihoz holati yangilandi"),
-    [post]
+    async (id: string, p: { action: string; toUser?: string; location?: string; reason: string }) => {
+      const u = currentUserObj(demoState) ?? DEMO_USERS.ombor;
+      commit((draft) => {
+        const ds = draft.datasets[draft.currentInstId];
+        const asset = ds?.assets.find((a) => a.id === id);
+        if (!asset || !ds) return;
+        const fromUser = asset.assignee;
+        if (p.toUser) asset.assignee = p.toUser;
+        if (p.location) asset.location = p.location;
+        if (p.action === "repair") asset.status = "ta'mirda";
+        else if (p.action === "writeoff") asset.status = "yozib olingan";
+        else asset.status = "faol";
+        if (!ds.transfers) ds.transfers = [];
+        ds.transfers.unshift({
+          id: `tr-${Date.now()}`,
+          assetId: asset.id,
+          kind: p.action,
+          fromUser,
+          toUser: p.toUser || fromUser,
+          location: p.location || asset.location || "",
+          reason: p.reason,
+          by: u.fio,
+          at: nowIso(),
+        });
+        addAuditEntry(ds, u, "Jihoz harakati", `${asset.name}: ${p.action}`);
+      });
+      toast({ title: "Jihoz holati yangilandi", tone: "success" });
+    },
+    [demoState, currentUserObj, commit, toast]
   );
 
   const maintenanceAction = useCallback(
-    (id: string, p: { action: string; note?: string; fileId?: number; decision?: string; inspector?: string; materialsIssued?: { name: string; qty: number }[] }) =>
-      post(`/api/maintenance/${id}`, p, "Ta'mir oqimi yangilandi"),
-    [post]
+    async (id: string, p: { action: string; note?: string; fileId?: number; decision?: string; inspector?: string; materialsIssued?: { name: string; qty: number }[] }) => {
+      const u = currentUserObj(demoState) ?? DEMO_USERS.ombor;
+      commit((draft) => {
+        const ds = draft.datasets[draft.currentInstId];
+        const m = ds?.maintenance.find((x) => x.id === id);
+        if (!m || !ds) return;
+        if (p.action === "assign") m.status = "jarayonda";
+        if (p.action === "complete") m.status = "bajarildi";
+        if (p.action === "verify") {
+          if (!ds.verifications) ds.verifications = [];
+          ds.verifications.unshift({
+            id: `v-${Date.now()}`,
+            subjectType: "maintenance",
+            subjectId: m.id,
+            kind: "photo_proof",
+            byUser: p.inspector || u.fio,
+            byRole: u.role,
+            note: p.note || "Foto-hisobot tasdiqlandi",
+            fileId: p.fileId,
+            decision: p.decision || "approved",
+            at: nowIso(),
+          });
+          m.status = "bajarildi-tasdiqlangan";
+        }
+        addAuditEntry(ds, u, "Ta'mir oqimi yangilandi", `${m.assetName} (${p.action})`);
+      });
+      toast({ title: "Ta'mir oqimi yangilandi", tone: "success" });
+    },
+    [demoState, currentUserObj, commit, toast]
   );
 
   const uploadFile = useCallback(
     async (file: File) => {
-      try {
-        const fd = new FormData();
-        fd.append("file", file);
-        const res = await fetch("/api/upload", { method: "POST", body: fd });
-        const data = await res.json().catch(() => ({ ok: false, error: "Server javob bermadi" }));
-        if (!res.ok || data.ok === false) return fail(data, res.status) as null;
-        toast({ title: "Fayl yuklandi", desc: file.name, tone: "success" });
-        return { id: data.id as number, url: data.url as string };
-      } catch {
-        fail({ error: "Yuklash amalga oshmadi" }, 0);
-        return null;
-      }
+      const url = URL.createObjectURL(file);
+      toast({ title: "Fayl yuklandi", desc: file.name, tone: "success" });
+      return { id: Math.floor(Date.now() % 100000), url };
     },
-    [fail, toast]
+    [toast]
   );
 
   const readNotif = useCallback(
     async (id: string) => {
-      await post("/api/notifications", { id });
+      commit((draft) => {
+        const ds = draft.datasets[draft.currentInstId];
+        const n = ds?.notifications.find((x) => x.id === id);
+        if (n) n.read = true;
+      });
     },
-    [post]
+    [commit]
   );
+
   const readAll = useCallback(async () => {
-    await post("/api/notifications", { all: true });
-  }, [post]);
+    commit((draft) => {
+      const ds = draft.datasets[draft.currentInstId];
+      ds?.notifications.forEach((n) => {
+        n.read = true;
+      });
+    });
+  }, [commit]);
 
   const setRisk = useCallback(
-    (id: string, state: "open" | "investigating" | "closed") => post(`/api/risk/${id}`, { status: state }, "Risk holati yangilandi"),
-    [post]
+    async (id: string, state: "open" | "investigating" | "closed") => {
+      const u = currentUserObj(demoState) ?? DEMO_USERS.director;
+      commit((draft) => {
+        const ds = draft.datasets[draft.currentInstId];
+        const rk = ds?.risks.find((x) => x.id === id);
+        if (rk && ds) {
+          rk.status = state;
+          addAuditEntry(ds, u, "Risk holati o'zgartirildi", `${rk.title} -> ${state}`);
+        }
+      });
+      toast({ title: "Risk holati yangilandi", tone: "success" });
+    },
+    [demoState, currentUserObj, commit, toast]
   );
 
   const toggleInstitution = useCallback(
     async (id: string) => {
-      await post(`/api/institutions/${id}`, {}, "Muassasa holati o'zgartirildi");
-      await refresh();
+      commit((draft) => {
+        const inst = draft.institutions.find((i) => i.id === id);
+        if (inst) inst.status = inst.status === "active" ? "suspended" : "active";
+      });
+      toast({ title: "Muassasa holati o'zgartirildi", tone: "info" });
     },
-    [post, refresh]
+    [commit, toast]
   );
 
   const createInstitution = useCallback(
-    (p: { name: string; region: string; inn: string }) => post("/api/institutions", p, "Muassasa ro'yxatdan o'tkazildi", p.name),
-    [post]
+    async (p: { name: string; region: string; inn: string }) => {
+      commit((draft) => {
+        const id = `inst-${Date.now()}`;
+        draft.institutions.push({
+          id,
+          name: p.name,
+          short: p.name.slice(0, 10).toUpperCase(),
+          region: p.region,
+          inn: p.inn,
+          status: "active",
+          since: nowIso().slice(0, 10),
+          admin: "Mas'ul admin",
+          adminPhone: "+998 71 200-00-00",
+          employees: 1,
+          requestCount: 0,
+        });
+        draft.datasets[id] = JSON.parse(JSON.stringify(draft.datasets.mv));
+      });
+      toast({ title: "Muassasa ro'yxatdan o'tkazildi", desc: p.name, tone: "success" });
+    },
+    [commit, toast]
   );
 
   const togglePerm = useCallback(
     async (k: PermKey, r: Role) => {
-      const current = perms[k]?.[r] ?? false;
-      try {
-        const res = await fetch("/api/permissions", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ perm: k, role: r, allowed: !current }),
-        });
-        const data = await res.json();
-        if (!res.ok || !data.ok) return void fail(data, res.status);
-        setPerms(data.perms);
-        toast({ title: "Ruxsat yangilandi", desc: `${k} · ${ROLE_LABEL[r]}`, tone: "info" });
-      } catch {
-        fail({ error: "Tizim bilan aloqa uzildi" }, 0);
-      }
+      const current = demoState.perms[k]?.[r] ?? false;
+      commit((draft) => {
+        if (!draft.perms[k]) draft.perms[k] = { ...DEFAULT_PERMS[k] };
+        draft.perms[k][r] = !current;
+      });
+      toast({ title: "Ruxsat yangilandi", desc: `${k} · ${ROLE_LABEL[r]}`, tone: "info" });
     },
-    [perms, fail, toast]
+    [demoState.perms, commit, toast]
   );
 
   /* ----------------------------- boshlash ------------------------------- */
 
-  useEffect(() => {
-    if (bootRef.current) return;
-    bootRef.current = true;
-    (async () => {
-      try {
-        const res = await fetch("/api/auth/me", { cache: "no-store" });
-        if (res.status === 401) {
-          setStatus("anon");
-          return;
-        }
-        const me = await res.json();
-        if (!me.ok) {
-          setStatus("anon");
-          return;
-        }
-        await refresh(me.user.institutionId);
-      } catch {
-        setStatus("anon");
-      }
-    })();
-  }, [refresh]);
+  const instId = demoState.currentInstId;
+  const dataset = demoState.datasets[instId] ?? EMPTY;
+  const perms = demoState.perms;
+  const institutions = demoState.institutions;
 
   const role: Role = session?.role ?? "employee";
   const user: SessionUser = useMemo(
@@ -439,7 +779,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const withDept: SessionUser = useMemo(() => {
     if (!session) return user;
     const emp = dataset.employees.find((e) => e.id === session.employeeId);
-    return { ...session, deptId: emp?.deptId ?? "" };
+    return { ...session, deptId: emp?.deptId ?? session.deptId ?? "" };
   }, [session, user, dataset.employees]);
 
   const inst = useMemo(

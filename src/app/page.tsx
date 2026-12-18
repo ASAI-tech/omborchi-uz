@@ -81,7 +81,7 @@ export default function LoginPage() {
 
         <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-[11.5px] text-navy200">
           <span className="flex items-center gap-1.5">
-            <span className="live-dot h-1.5 w-1.5 rounded-full bg-ok" /> PostgreSQL · autentifikatsiyalangan sessiya
+            <span className="live-dot h-1.5 w-1.5 rounded-full bg-ok" /> Bazasiz Demo Rejim · 3 ta asosiy rol paneli
           </span>
           <span className="num">v3.0.0</span>
           <span>© 2026 SHAFFOF TA'MINOT</span>
@@ -156,10 +156,18 @@ export default function LoginPage() {
                 <button
                   key={d.login}
                   type="button"
-                  onClick={() => {
+                  onClick={async () => {
                     setLg(d.login);
                     setPw(DEMO_PASSWORD);
                     setErr(null);
+                    setBusy(true);
+                    const error = await login(d.login, DEMO_PASSWORD);
+                    setBusy(false);
+                    if (error) {
+                      setErr(error);
+                      return;
+                    }
+                    router.push("/app/dashboard");
                   }}
                   className={cn(
                     "cursor-pointer rounded-[5px] border bg-white px-3 py-2 text-left transition-colors",
